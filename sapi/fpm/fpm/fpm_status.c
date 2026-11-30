@@ -2,6 +2,7 @@
 
 #include "php.h"
 #include "zend_long.h"
+#include "Zend/zend_smart_str.h"
 #include "SAPI.h"
 #include <stdio.h>
 
@@ -43,6 +44,38 @@ int fpm_status_init_child(struct fpm_worker_pool_s *wp) /* {{{ */
 	return 0;
 }
 /* }}} */
+
+/* Keep the status formatter independent of the optional JSON extension. */
+static char *fpm_status_escape(const char *str, zend_bool encode_html, zend_bool encode_json, zend_string **tmp)
+{
+	*tmp = NULL;
+	if (!*str) return NULL;
+	if (encode_html) {
+		*tmp = php_escape_html_entities_ex((unsigned char *) str, strlen(str), 1,
+			ENT_DISALLOWED | ENT_HTML_DOC_XML1 | ENT_COMPAT, NULL, 1);
+		return ZSTR_VAL(*tmp);
+	}
+	if (encode_json) {
+		const unsigned char *p = (const unsigned char *) str;
+		smart_str escaped = {0};
+		static const char hex[] = "0123456789abcdef";
+		for (; *p; p++) {
+			if (*p == '"' || *p == '\\') {
+				smart_str_appendc(&escaped, '\\');
+				smart_str_appendc(&escaped, *p);
+			} else if (*p < 0x20) {
+				smart_str_appends(&escaped, "\\u00");
+				smart_str_appendc(&escaped, hex[*p >> 4]);
+				smart_str_appendc(&escaped, hex[*p & 15]);
+			} else {
+				smart_str_appendc(&escaped, *p);
+			}
+		}
+		*tmp = smart_str_extract(&escaped);
+		return ZSTR_VAL(*tmp);
+	}
+	return (char *) str;
+}
 
 int fpm_status_export_to_zval(zval *status)
 {
@@ -147,7 +180,7 @@ int fpm_status_handle_request(void) /* {{{ */
 	struct fpm_scoreboard_proc_s proc;
 	char *buffer, *time_format, time_buffer[64];
 	time_t now_epoch;
-	int full, encode;
+	int full, encode, encode_json;
 	char *short_syntax, *short_post;
 	char *full_pre, *full_syntax, *full_post, *full_separator;
 	zend_string *_GET_str;
@@ -227,6 +260,7 @@ int fpm_status_handle_request(void) /* {{{ */
 		short_syntax = short_post = NULL;
 		full_separator = full_pre = full_syntax = full_post = NULL;
 		encode = 0;
+		encode_json = 0;
 
 		/* HTML */
 		if (fpm_php_get_string_from_table(_GET_str, "html")) {
@@ -357,6 +391,7 @@ int fpm_status_handle_request(void) /* {{{ */
 
 			/* JSON */
 		} else if (fpm_php_get_string_from_table(_GET_str, "json")) {
+			encode_json = 1;
 			sapi_add_header_ex(ZEND_STRL("Content-Type: application/json"), 1, 1);
 			time_format = "%s";
 
@@ -483,8 +518,8 @@ int fpm_status_handle_request(void) /* {{{ */
 		if (full_syntax) {
 			unsigned int i;
 			int first;
-			zend_string *tmp_query_string;
-			char *query_string;
+			zend_string *tmp_request_method_string, *tmp_request_uri_string, *tmp_query_string, *tmp_auth_user_string, *tmp_script_filename_string;
+			char *request_method_string, *request_uri_string, *query_string, *auth_user_string, *script_filename_string;
 			struct timeval duration, now;
 #ifdef HAVE_FPM_LQ
 			float cpu;
@@ -511,16 +546,11 @@ int fpm_status_handle_request(void) /* {{{ */
 					}
 				}
 
-				query_string = NULL;
-				tmp_query_string = NULL;
-				if (proc.query_string[0] != '\0') {
-					if (!encode) {
-						query_string = proc.query_string;
-					} else {
-						tmp_query_string = php_escape_html_entities_ex((unsigned char *)proc.query_string, strlen(proc.query_string), 1, ENT_HTML_IGNORE_ERRORS & ENT_COMPAT, NULL, 1);
-						query_string = ZSTR_VAL(tmp_query_string);
-					}
-				}
+				request_method_string = fpm_status_escape(proc.request_method, encode, encode_json, &tmp_request_method_string);
+				request_uri_string = fpm_status_escape(proc.request_uri, encode, encode_json, &tmp_request_uri_string);
+				query_string = fpm_status_escape(proc.query_string, encode, encode_json, &tmp_query_string);
+				auth_user_string = fpm_status_escape(proc.auth_user, encode, encode_json, &tmp_auth_user_string);
+				script_filename_string = fpm_status_escape(proc.script_filename, encode, encode_json, &tmp_script_filename_string);
 
 #ifdef HAVE_FPM_LQ
 				/* prevent NaN */
@@ -544,13 +574,13 @@ int fpm_status_handle_request(void) /* {{{ */
 					(unsigned long) (now_epoch - proc.start_epoch),
 					proc.requests,
 					duration.tv_sec * 1000000UL + duration.tv_usec,
-					proc.request_method[0] != '\0' ? proc.request_method : "-",
-					proc.request_uri[0] != '\0' ? proc.request_uri : "-",
+					request_method_string ? request_method_string : "-",
+					request_uri_string ? request_uri_string : "-",
 					query_string ? "?" : "",
 					query_string ? query_string : "",
 					proc.content_length,
-					proc.auth_user[0] != '\0' ? proc.auth_user : "-",
-					proc.script_filename[0] != '\0' ? proc.script_filename : "-",
+					auth_user_string ? auth_user_string : "-",
+					script_filename_string ? script_filename_string : "-",
 #ifdef HAVE_FPM_LQ
 					proc.request_stage == FPM_REQUEST_ACCEPTING ? cpu : 0.,
 #endif
@@ -558,9 +588,11 @@ int fpm_status_handle_request(void) /* {{{ */
 				PUTS(buffer);
 				efree(buffer);
 
-				if (tmp_query_string) {
-					zend_string_free(tmp_query_string);
-				}
+				if (tmp_request_method_string) zend_string_release(tmp_request_method_string);
+				if (tmp_request_uri_string) zend_string_release(tmp_request_uri_string);
+				if (tmp_query_string) zend_string_release(tmp_query_string);
+				if (tmp_auth_user_string) zend_string_release(tmp_auth_user_string);
+				if (tmp_script_filename_string) zend_string_release(tmp_script_filename_string);
 			}
 
 			if (full_post) {
