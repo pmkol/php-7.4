@@ -1,0 +1,174 @@
+name: Publish PHP 7.4 source release
+
+on:
+  push:
+    branches:
+      - PHP-7.4
+    paths:
+      - 'scripts/dev/release-notes.py'
+    tags:
+      - 'php-7.4-*'
+  workflow_dispatch:
+    inputs:
+      release_name:
+        description: 'Release name, e.g. php-7.4-20261201 (blank: today in Asia/Hong_Kong)'
+        required: false
+        type: string
+      notes_only:
+        description: Update only the notes of an existing release
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: php74-source-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || (github.event_name == 'workflow_dispatch' && !inputs.notes_only)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Select release name and source
+        id: release
+        env:
+          INPUT_RELEASE: ${{ inputs.release_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ $EVENT_NAME == push ]]; then
+            release=$REF_NAME
+          else
+            release=${INPUT_RELEASE:-php-7.4-$(TZ=Asia/Hong_Kong date +%Y%m%d)}
+          fi
+          if [[ ! $release =~ ^php-7\.4-[0-9]{8}(-[1-9][0-9]*)?$ ]]; then
+            echo 'Use php-7.4-YYYYMMDD, optionally followed by -N.' >&2
+            exit 1
+          fi
+          if git show-ref --verify --quiet "refs/tags/$release"; then
+            test "$(git rev-parse "refs/tags/$release^{commit}")" = "$(git rev-parse HEAD)"
+          else
+            git tag "$release" HEAD
+          fi
+          echo "name=$release" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Generate security release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_NAME: ${{ steps.release.outputs.name }}
+        run: |
+          gh release list --limit 1000 --exclude-drafts --exclude-pre-releases \
+            --json tagName --jq '.[].tagName' > "$RUNNER_TEMP/php74-published-tags.txt"
+          python3 scripts/dev/release-notes.py "$RELEASE_NAME" --repository "$GH_REPO" \
+            --released-tags-file "$RUNNER_TEMP/php74-published-tags.txt" > "$RUNNER_TEMP/php74-release-notes.md"
+
+      - name: Install release build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf bison re2c build-essential pkg-config \
+            wget ca-certificates gzip bzip2 xz-utils
+
+      - name: Generate and verify source distributions
+        env:
+          RELEASE_NAME: ${{ steps.release.outputs.name }}
+        run: scripts/dev/package-release "$RELEASE_NAME"
+
+      - name: Publish release and source archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_NAME: ${{ steps.release.outputs.name }}
+          SOURCE_COMMIT: ${{ steps.release.outputs.commit }}
+        run: |
+          # Verify an existing remote tag, or create it for a manual run.
+          if remote_commit=$(gh api "repos/$GH_REPO/commits/$RELEASE_NAME" --jq .sha 2>/dev/null); then
+            test "$remote_commit" = "$SOURCE_COMMIT"
+          else
+            gh api --method POST "repos/$GH_REPO/git/refs" \
+              -f "ref=refs/tags/$RELEASE_NAME" -f "sha=$SOURCE_COMMIT"
+          fi
+
+          # Published releases are never overwritten by reruns. A draft left by
+          # an interrupted upload can be completed using the same source commit.
+          if existing=$(gh release view "$RELEASE_NAME" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [[ $existing != true ]]; then
+              echo 'Release already published; use a new date or an -N suffix.' >&2
+              exit 1
+            fi
+          else
+            gh release create "$RELEASE_NAME" --verify-tag --draft \
+              --title "$RELEASE_NAME" --notes-file "$RUNNER_TEMP/php74-release-notes.md"
+          fi
+          gh release upload "$RELEASE_NAME" \
+            "dist/$RELEASE_NAME.tar.gz" "dist/$RELEASE_NAME.tar.bz2" \
+            "dist/$RELEASE_NAME.tar.xz" --clobber
+          gh release edit "$RELEASE_NAME" --draft=false --latest \
+            --notes-file "$RUNNER_TEMP/php74-release-notes.md"
+          echo "Published https://github.com/$GH_REPO/releases/tag/$RELEASE_NAME" >> "$GITHUB_STEP_SUMMARY"
+
+  refresh-notes:
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/PHP-7.4') || (github.event_name == 'workflow_dispatch' && inputs.notes_only)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check out note generator and release history
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Update existing release notes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_RELEASE: ${{ inputs.release_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          # Force-push path filters can include the entire squashed commit.
+          # Compare actual branch tips before replacing manually edited notes.
+          if [[ $EVENT_NAME == push && $BEFORE_SHA != 0000000000000000000000000000000000000000 ]]; then
+            if ! git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null; then
+              git fetch --no-tags origin "$BEFORE_SHA"
+            fi
+            if git diff --quiet "$BEFORE_SHA" "$GITHUB_SHA" -- scripts/dev/release-notes.py; then
+              echo 'Note generator unchanged; preserving existing release notes.' >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          gh release list --limit 1000 --exclude-drafts --exclude-pre-releases \
+            --json tagName --jq '.[].tagName' > "$RUNNER_TEMP/php74-published-tags.txt"
+          release=$INPUT_RELEASE
+          if [[ -z $release ]]; then
+            release=$(grep -m1 -E '^php-7\.4-[0-9]{8}(-[1-9][0-9]*)?$' "$RUNNER_TEMP/php74-published-tags.txt" || true)
+          fi
+          if [[ -z $release ]]; then
+            echo 'No published PHP 7.4 release to update.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python3 scripts/dev/release-notes.py "$release" --repository "$GH_REPO" \
+            --released-tags-file "$RUNNER_TEMP/php74-published-tags.txt" > "$RUNNER_TEMP/php74-release-notes.md"
+          test "$(gh release view "$release" --json isDraft --jq .isDraft)" = false
+          gh release edit "$release" --notes-file "$RUNNER_TEMP/php74-release-notes.md"
+          echo "Updated notes: https://github.com/$GH_REPO/releases/tag/$release" >> "$GITHUB_STEP_SUMMARY"
