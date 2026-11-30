@@ -54,6 +54,8 @@ static void cleanup_xml_node(xmlNodePtr node)
 			if (is_blank(trav->content)) {
 				del = trav;
 			}
+		} else if (trav->type == XML_DTD_NODE) {
+			/* Entity references may retain content owned by the DTD. */
 		} else if ((trav->type != XML_ELEMENT_NODE) &&
 		           (trav->type != XML_CDATA_SECTION_NODE)) {
 			del = trav;
