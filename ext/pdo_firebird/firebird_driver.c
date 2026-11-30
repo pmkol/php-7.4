@@ -244,7 +244,8 @@ static int firebird_handle_quoter(pdo_dbh_t *dbh, const char *unquoted, size_t u
 	char **quoted, size_t *quotedlen, enum pdo_param_type paramtype)
 {
 	size_t qcount = 0;
-	char const *co, *l, *r;
+	char const *co, *l;
+	const char *end = unquoted + unquotedlen;
 	char *c;
 
 	if (!unquotedlen) {
@@ -256,7 +257,9 @@ static int firebird_handle_quoter(pdo_dbh_t *dbh, const char *unquoted, size_t u
 
 	/* Firebird only requires single quotes to be doubled if string lengths are used */
 	/* count the number of ' characters */
-	for (co = unquoted; (co = strchr(co,'\'')); qcount++, co++);
+	for (co = unquoted; co < end; co++) {
+		if (*co == '\'') qcount++;
+	}
 
 	if (UNEXPECTED(unquotedlen > ZSTR_MAX_LEN - 2 || qcount > ZSTR_MAX_LEN - unquotedlen - 2)) {
 		return 0;
@@ -265,16 +268,11 @@ static int firebird_handle_quoter(pdo_dbh_t *dbh, const char *unquoted, size_t u
 	*quoted = c = emalloc(*quotedlen+1);
 	*c++ = '\'';
 
-	/* foreach (chunk that ends in a quote) */
-	for (l = unquoted; (r = strchr(l,'\'')); l = r+1) {
-		strncpy(c, l, r-l+1);
-		c += (r-l+1);
-		/* add the second quote */
-		*c++ = '\'';
+	for (l = unquoted; l < end; l++) {
+		*c++ = *l;
+		if (*l == '\'') *c++ = '\'';
 	}
 
-	/* copy the remainder */
-	strncpy(c, l, *quotedlen-(c-*quoted)-1);
 	(*quoted)[*quotedlen-1] = '\'';
 	(*quoted)[*quotedlen]   = '\0';
 
@@ -370,7 +368,7 @@ static int firebird_alloc_prepare_stmt(pdo_dbh_t *dbh, const char *sql, size_t s
 	zend_long l, pindex = -1;
 
 	/* Firebird allows SQL statements up to 64k, so bail if it doesn't fit */
-	if (sql_len > 65536) {
+	if (sql_len > 65535) {
 		strcpy(dbh->error_code, "01004");
 		return 0;
 	}
@@ -429,7 +427,7 @@ static int firebird_alloc_prepare_stmt(pdo_dbh_t *dbh, const char *sql, size_t s
 	}
 
 	/* prepare the statement */
-	if (isc_dsql_prepare(H->isc_status, &H->tr, s, 0, new_sql, H->sql_dialect, out_sqlda)) {
+	if (isc_dsql_prepare(H->isc_status, &H->tr, s, (unsigned short)(c - new_sql - 1), new_sql, H->sql_dialect, out_sqlda)) {
 		RECORD_ERROR(dbh);
 		efree(new_sql);
 		return 0;
