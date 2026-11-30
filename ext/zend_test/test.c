@@ -207,8 +207,21 @@ static const zend_function_entry zend_test_trait_methods[] = {
     ZEND_FE_END
 };
 
+static PHP_INI_MH(OnUpdateZendTestWarnOnStartup)
+{
+	if (new_value && zend_string_equals_literal(new_value, "1")) {
+		zend_error(E_WARNING, "Test startup warning from zend_test");
+	}
+	return SUCCESS;
+}
+
+PHP_INI_BEGIN()
+	PHP_INI_ENTRY("zend_test.warn_on_startup", "0", PHP_INI_SYSTEM, OnUpdateZendTestWarnOnStartup)
+PHP_INI_END()
+
 PHP_MINIT_FUNCTION(zend_test)
 {
+	REGISTER_INI_ENTRIES();
 	zend_class_entry class_entry;
 
 	INIT_CLASS_ENTRY(class_entry, "_ZendTestInterface", NULL);
@@ -270,6 +283,7 @@ PHP_MINIT_FUNCTION(zend_test)
 
 PHP_MSHUTDOWN_FUNCTION(zend_test)
 {
+	UNREGISTER_INI_ENTRIES();
 	return SUCCESS;
 }
 
