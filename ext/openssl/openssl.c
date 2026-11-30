@@ -6683,7 +6683,13 @@ static int php_openssl_cipher_update(const EVP_CIPHER *cipher_type,
 		return FAILURE;
 	}
 
-	*poutbuf = zend_string_alloc((int)data_len + EVP_CIPHER_block_size(cipher_type), 0);
+	size_t block_size = EVP_CIPHER_block_size(cipher_type);
+#ifdef EVP_CIPH_WRAP_MODE
+	if (EVP_CIPHER_mode(cipher_type) == EVP_CIPH_WRAP_MODE) {
+		block_size *= 2;
+	}
+#endif
+	*poutbuf = zend_string_safe_alloc(1, data_len, block_size, 0);
 
 	if (!EVP_CipherUpdate(cipher_ctx, (unsigned char*)ZSTR_VAL(*poutbuf),
 					&i, (unsigned char *)data, (int)data_len)) {
