@@ -1,0 +1,113 @@
+name: Publish PHP 7.4 source release
+
+on:
+  push:
+    tags:
+      - 'php-7.4-*'
+  workflow_dispatch:
+    inputs:
+      release_name:
+        description: 'Release name, e.g. php-7.4-20261201 (blank: today in Asia/Hong_Kong)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: php74-source-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out release source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Select release name and source
+        id: release
+        env:
+          INPUT_RELEASE: ${{ inputs.release_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [[ $EVENT_NAME == push ]]; then
+            release=$REF_NAME
+          else
+            release=${INPUT_RELEASE:-php-7.4-$(TZ=Asia/Hong_Kong date +%Y%m%d)}
+          fi
+          if [[ ! $release =~ ^php-7\.4-[0-9]{8}(-[1-9][0-9]*)?$ ]]; then
+            echo 'Use php-7.4-YYYYMMDD, optionally followed by -N.' >&2
+            exit 1
+          fi
+          if git show-ref --verify --quiet "refs/tags/$release"; then
+            test "$(git rev-parse "refs/tags/$release^{commit}")" = "$(git rev-parse HEAD)"
+          else
+            git tag "$release" HEAD
+          fi
+          echo "name=$release" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Install release build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf bison re2c build-essential pkg-config \
+            wget ca-certificates gzip bzip2 xz-utils
+
+      - name: Generate and verify source distributions
+        env:
+          RELEASE_NAME: ${{ steps.release.outputs.name }}
+        run: scripts/dev/package-release "$RELEASE_NAME"
+
+      - name: Publish release and source archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_NAME: ${{ steps.release.outputs.name }}
+          SOURCE_COMMIT: ${{ steps.release.outputs.commit }}
+        run: |
+          # Verify an existing remote tag, or create it for a manual run.
+          if remote_commit=$(gh api "repos/$GH_REPO/commits/$RELEASE_NAME" --jq .sha 2>/dev/null); then
+            test "$remote_commit" = "$SOURCE_COMMIT"
+          else
+            gh api --method POST "repos/$GH_REPO/git/refs" \
+              -f "ref=refs/tags/$RELEASE_NAME" -f "sha=$SOURCE_COMMIT"
+          fi
+
+          # Published releases are never overwritten by reruns. A draft left by
+          # an interrupted upload can be completed using the same source commit.
+          if existing=$(gh release view "$RELEASE_NAME" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [[ $existing != true ]]; then
+              echo 'Release already published; use a new date or an -N suffix.' >&2
+              exit 1
+            fi
+          else
+            cat > "$RUNNER_TEMP/php74-release-notes.md" <<EOF
+          PHP 7.4 security-patched source distribution from commit $SOURCE_COMMIT.
+
+          Download one of the attached **$RELEASE_NAME.tar.gz**, **.tar.bz2** or **.tar.xz** archives. These include the generated configure script, configuration header template, lexers and parsers, using PHP's upstream distribution tools.
+
+          Extract the archive, run `./configure` with your usual options, then `make`. Autoconf, Bison and re2c are not needed for an ordinary build from these packages. Extension development libraries are still required for the extensions you enable.
+
+          Verify downloads with **SHA256SUMS**. GitHub's automatic **Source code** links contain Git snapshots and do not include these generated files.
+
+          This is a maintained fork's source package, not an official PHP release. The PHP engine version follows the source branch; the date identifies this package release.
+          EOF
+            gh release create "$RELEASE_NAME" --verify-tag --draft \
+              --title "$RELEASE_NAME" --notes-file "$RUNNER_TEMP/php74-release-notes.md"
+          fi
+          gh release upload "$RELEASE_NAME" \
+            "dist/$RELEASE_NAME.tar.gz" "dist/$RELEASE_NAME.tar.bz2" \
+            "dist/$RELEASE_NAME.tar.xz" dist/SHA256SUMS --clobber
+          gh release edit "$RELEASE_NAME" --draft=false --latest
+          echo "Published https://github.com/$GH_REPO/releases/tag/$RELEASE_NAME" >> "$GITHUB_STEP_SUMMARY"

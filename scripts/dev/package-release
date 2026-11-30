@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Build and verify source distributions using PHP's upstream release tools.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+
+release=${1:?Usage: scripts/dev/package-release php-7.4-YYYYMMDD[-N]}
+if [[ ! $release =~ ^php-7\.4-[0-9]{8}(-[1-9][0-9]*)?$ ]]; then
+    echo 'Expected php-7.4-YYYYMMDD, optionally followed by -N.' >&2
+    exit 1
+fi
+release_date=${release:8:8}
+parsed_date=$(date -d "${release_date:0:4}-${release_date:4:2}-${release_date:6:2}" +%Y%m%d)
+[[ $parsed_date == "$release_date" ]]
+
+source_commit=$(git rev-parse --verify "refs/tags/$release^{commit}")
+[[ $source_commit == "$(git rev-parse HEAD)" ]] || {
+    echo 'Check out the release tag before packaging.' >&2
+    exit 1
+}
+
+for extension in tar.gz tar.bz2 tar.xz; do
+    if [[ -e $release.$extension || -e dist/$release.$extension ]]; then
+        echo "Package already exists: $release.$extension" >&2
+        exit 1
+    fi
+done
+
+# makedist exports the tag, runs buildconf/genfiles, includes the PEAR
+# installer and packages generated files with consistent timestamps.
+TAR_OPTIONS=--format=gnu sh -e scripts/dev/makedist "$release"
+
+verify_dir=$(mktemp -d "${TMPDIR:-/tmp}/php74-release-verify.XXXXXXXX")
+trap 'rm -rf -- "$verify_dir"' EXIT
+tar -xJf "$release.tar.xz" -C "$verify_dir"
+source_dir=$verify_dir/$release
+
+required_files=(
+    configure main/php_config.h.in
+    Zend/zend_language_parser.c Zend/zend_language_parser.h
+    Zend/zend_language_scanner.c
+    Zend/zend_ini_parser.c Zend/zend_ini_parser.h Zend/zend_ini_scanner.c
+    sapi/phpdbg/phpdbg_parser.c sapi/phpdbg/phpdbg_parser.h
+    sapi/phpdbg/phpdbg_lexer.c
+    ext/json/json_parser.tab.c ext/json/json_parser.tab.h
+    ext/json/json_scanner.c ext/pdo/pdo_sql_parser.c
+    ext/standard/var_unserializer.c ext/standard/url_scanner_ex.c
+    ext/phar/phar_path_check.c pear/install-pear-nozlib.phar
+)
+for file in "${required_files[@]}"; do
+    [[ -s $source_dir/$file ]] || {
+        echo "Missing generated release file: $file" >&2
+        exit 1
+    }
+done
+[[ -x $source_dir/configure ]]
+
+# An end user's source package must build without running the generators.
+# Configure can accept existing generated files even when the tools are absent;
+# make overrides ensure any attempted regeneration actually fails this check.
+(
+    cd "$source_dir"
+    export PHP_AUTOCONF=/bin/false PHP_AUTOHEADER=/bin/false
+    RE2C=/bin/false YACC=/bin/false ./configure \
+        --disable-all --enable-cli --disable-cgi --disable-phpdbg --without-pear
+    make -j"${JOBS:-2}" RE2C=/bin/false YACC=/bin/false
+    sapi/cli/php -n -r '
+        if (PHP_MAJOR_VERSION !== 7 || PHP_MINOR_VERSION !== 4) { exit(1); }
+        echo "Source package CLI smoke test passed: ", PHP_VERSION, PHP_EOL;
+    '
+)
+
+mkdir -p dist
+for extension in tar.gz tar.bz2 tar.xz; do
+    mv "$release.$extension" dist/
+done
+(
+    cd dist
+    sha256sum "$release.tar.gz" "$release.tar.bz2" "$release.tar.xz" > SHA256SUMS
+    sha256sum --check SHA256SUMS
+)
+echo "Verified release packages for $release ($source_commit) are in dist/."
