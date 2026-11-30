@@ -21,6 +21,10 @@
 #endif
 
 #include "php.h"
+#ifdef HAVE_LIBXML
+#include <libxml/parser.h>
+#include <libxml/globals.h>
+#endif
 #include "php_ini.h"
 #include "ext/standard/info.h"
 #include "php_test.h"
@@ -289,7 +293,23 @@ PHP_MINFO_FUNCTION(zend_test)
 	php_info_print_table_end();
 }
 
+#ifdef HAVE_LIBXML
+static ZEND_FUNCTION(zend_test_override_libxml_global_state)
+{
+	if (zend_parse_parameters_none() == FAILURE) return;
+	xmlLoadExtDtdDefaultValue = 1;
+	xmlDoValidityCheckingDefaultValue = 1;
+	(void) xmlPedanticParserDefault(1);
+	(void) xmlSubstituteEntitiesDefault(1);
+	(void) xmlLineNumbersDefault(1);
+	(void) xmlKeepBlanksDefault(0);
+}
+#endif
+
 static const zend_function_entry zend_test_functions[] = {
+#ifdef HAVE_LIBXML
+	ZEND_FE(zend_test_override_libxml_global_state, NULL)
+#endif
 	ZEND_FE(zend_test_array_return, arginfo_zend_test_array_return)
 	ZEND_FE(zend_test_nullable_array_return, arginfo_zend_test_nullable_array_return)
 	ZEND_FE(zend_test_void_return, arginfo_zend_test_void_return)
